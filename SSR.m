@@ -1,4 +1,4 @@
-// libssr.dylib - screen-space reflections, only while it rains
+// libssr.dylib - screen-space reflections, while the road is wet
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -144,7 +144,13 @@ static void Apply(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
     @synchronized (gLock) { depth = gDepth; gDepth = nil; }
 
     float goal = fminf(gRain * 3.0f, 1.0f);
-    gWet += (goal - gWet) * 0.02f; // fade in and out
+    // road wetness: soaks in about 10 s of rain, takes about 2 minutes to dry
+    static CFTimeInterval last;
+    CFTimeInterval now = CACurrentMediaTime();
+    float dt = last ? fminf((float)(now - last), 0.5f) : 0;
+    last = now;
+    if (goal > gWet) gWet = fminf(goal, gWet + dt / 10.0f);
+    else gWet = fmaxf(goal, gWet - dt / 120.0f);
     float wet = gWet;
     if (wet < 0.01f || !depth || target.framebufferOnly) return; // dry: do nothing
 
