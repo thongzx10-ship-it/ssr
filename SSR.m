@@ -1,77 +1,125 @@
-// libssr.dylib - experimental screen-space reflections, post process before present
+// libssr.dylib - screen-space reflections, only while it rains
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 
 static id<MTLTexture> gDepth, gDepthCopy, gColorCopy;
 static id<MTLRenderPipelineState> gPSO;
-static NSObject *gLock;
 static id<MTLCommandQueue> gQueue;
+static NSObject *gLock;
 static char kDone;
-
-static int nDepth, nPick, nPresent, nRun;
-static NSString *gLast = @"-", *gSeen = @"-";
+static volatile float gRain;
+static volatile int gHasWeather;
+static float gWet;
 
 static void Log(NSString *s) {
-    gLast = s;
     NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/ssr.log"];
     FILE *f = fopen(p.UTF8String, "a");
     if (f) { fprintf(f, "%s\n", s.UTF8String); fclose(f); }
 }
-#define LOG_ONCE(...) do { static dispatch_once_t o; dispatch_once(&o, ^{ Log([NSString stringWithFormat:__VA_ARGS__]); }); } while (0)
+
+// ---- weather, read through the ScriptHookV that ships with the game ----
+static void (*pInit)(uint64_t);
+static uint64_t *(*pCall)(void);
+static void (*pWait)(uint32_t);
+
+static void WeatherScript(void) {
+    for (;;) {
+        pInit(0x96695E368AD855F3ULL); // GET_RAIN_LEVEL, 0..1
+        uint64_t *r = pCall();
+        if (r) { gRain = *(float *)r; gHasWeather = 1; }
+        pWait(250);
+    }
+}
+
+static BOOL ConnectWeather(void) {
+    NSString *path = [[NSBundle mainBundle].privateFrameworksPath stringByAppendingPathComponent:@"ScriptHookV.dylib"];
+    void *h = dlopen(path.UTF8String, RTLD_NOW | RTLD_NOLOAD);
+    if (!h) return NO;
+    void (*reg)(void *, void (*)(void)) = dlsym(h, "scriptRegister");
+    pInit = dlsym(h, "nativeInit");
+    pCall = dlsym(h, "nativeCall");
+    pWait = dlsym(h, "scriptWait");
+    if (!reg || !pInit || !pCall || !pWait) return NO;
+    Dl_info info;
+    dladdr((const void *)WeatherScript, &info);
+    reg(info.dli_fbase, WeatherScript);
+    Log(@"weather script registered");
+    return YES;
+}
+
+// a warning is shown only if the weather still cannot be read after 2 minutes
+static void Watch(void) {
+    static CATextLayer *text;
+    static BOOL connected;
+    static int seconds;
+    [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t) {
+        if (!connected) connected = ConnectWeather();
+        if (gHasWeather) { [text removeFromSuperlayer]; [t invalidate]; return; }
+        if ((seconds += 2) < 120 || text) return;
+        id app = [NSClassFromString(@"UIApplication") valueForKey:@"sharedApplication"];
+        CALayer *root = [[[app valueForKey:@"windows"] lastObject] valueForKey:@"layer"];
+        if (!root) return;
+        text = [CATextLayer layer];
+        text.frame = CGRectMake(60, 24, 500, 20);
+        text.fontSize = 12;
+        text.contentsScale = 3;
+        text.zPosition = 10000;
+        text.string = connected ? @"SSR: script thoi tiet chua chay" : @"SSR: khong thay ScriptHookV";
+        [root addSublayer:text];
+    }];
+}
 
 static NSString *const kShader = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
-"struct V { float4 p [[position]]; float2 uv; };\n"
-"vertex V vs(uint i [[vertex_id]]) {\n"
-"  float2 uv = float2((i << 1) & 2, i & 2);\n"
-"  return { float4(uv * float2(2,-2) + float2(-1,1), 0, 1), uv };\n"
-"}\n"
-"constexpr sampler sl(filter::linear, address::clamp_to_edge);\n"
-"constexpr sampler sn(filter::nearest, address::clamp_to_edge);\n"
-"constant float T = 0.466;\n" // tan(fov/2), about 50 deg vertical
-// reversed Z: view distance is proportional to 1/depth
-"static float3 viewPos(float2 uv, float d, float a) {\n"
-"  float z = 1.0 / max(d, 1e-6);\n"
-"  return float3((uv.x*2-1)*a*T*z, (1-uv.y*2)*T*z, z);\n"
-"}\n"
-"fragment float4 fs(V in [[stage_in]], texture2d<float> col [[texture(0)]], depth2d<float> dep [[texture(1)]]) {\n"
-"  float4 base = col.sample(sl, in.uv);\n"
-"  if (abs(in.uv.x - 0.5) < 0.008 && in.uv.y < 0.02) return float4(0,1,0,1);\n"
-"  float d = dep.sample(sn, in.uv);\n"
-"  if (d <= 1e-5 || in.uv.y < 0.4) return base;\n"
-"  float a = float(col.get_width()) / col.get_height();\n"
-"  float2 t = 1.0 / float2(dep.get_width(), dep.get_height());\n"
-"  float3 P = viewPos(in.uv, d, a);\n"
-"  float2 ux = in.uv + float2(t.x, 0), uy = in.uv + float2(0, t.y);\n"
-"  float3 dx = viewPos(ux, dep.sample(sn, ux), a) - P;\n"
-"  float3 dy = viewPos(uy, dep.sample(sn, uy), a) - P;\n"
-"  float3 N = normalize(cross(dx, dy));\n"
-"  if (dot(N, P) > 0) N = -N;\n"
-"  if (N.y < 0.8) return base;\n" // only flat ground
-"  float3 V_ = normalize(P), R = reflect(V_, N);\n"
-"  float step = P.z * 0.04;\n"
-"  float3 q = P;\n"
-"  for (int i = 0; i < 40; i++) {\n"
-"    q += R * step; step *= 1.07;\n"
-"    if (q.z <= 0) break;\n"
-"    float2 uv = float2(q.x/(q.z*a*T), -q.y/(q.z*T)) * 0.5 + 0.5;\n"
-"    if (any(uv < 0) || any(uv > 1)) break;\n"
-"    float sd = dep.sample(sn, uv);\n"
-"    if (sd <= 1e-5) continue;\n"
-"    float diff = q.z - 1.0 / sd;\n"
-"    if (diff > 0 && diff < step * 1.5) {\n"
-"      float2 e = smoothstep(float2(0.0), float2(0.1), uv) * smoothstep(float2(0.0), float2(0.1), 1.0 - uv);\n"
-"      float fres = pow(1 - saturate(dot(-V_, N)), 3.0);\n"
-"      float k = e.x * e.y * (0.15 + 0.6 * fres);\n" // strength
-"      return float4(mix(base.rgb, col.sample(sl, uv).rgb, k), base.a);\n"
-"    }\n"
-"  }\n"
-"  return base;\n"
-"}\n";
+"struct V{float4 p[[position]];float2 uv;};\n"
+"vertex V vs(uint i[[vertex_id]]){float2 u=float2((i<<1)&2,i&2);return{float4(u*float2(2,-2)+float2(-1,1),0,1),u};}\n"
+"constexpr sampler sl(filter::linear,address::clamp_to_edge);\n"
+"constexpr sampler sn(filter::nearest,address::clamp_to_edge);\n"
+"constant float T=0.466;\n"
+"static float3 VP(depth2d<float> D,float2 u,float a){float z=1.0/max(float(D.sample(sn,u)),1e-6);return float3((u.x*2.0-1.0)*a*T*z,(1.0-u.y*2.0)*T*z,z);}\n"
+"static float2 PR(float3 q,float a){return float2(q.x/(q.z*a*T),-q.y/(q.z*T))*0.5+0.5;}\n"
+"static float3 NR(depth2d<float> D,float2 u,float3 p,float a,float r){\n"
+"float2 x=float2(r/D.get_width(),0.0),y=float2(0.0,r/D.get_height());\n"
+"float3 l=p-VP(D,u-x,a),g=VP(D,u+x,a)-p,t=p-VP(D,u-y,a),b=VP(D,u+y,a)-p;\n"
+"float3 n=normalize(cross(abs(l.z)<abs(g.z)?l:g,abs(t.z)<abs(b.z)?t:b));\n"
+"return dot(n,p)>0.0?-n:n;}\n"
+"fragment float4 fs(V in[[stage_in]],texture2d<float> C[[texture(0)]],depth2d<float> D[[texture(1)]],constant float&wet[[buffer(0)]]){\n"
+"float4 base=C.sample(sl,in.uv);\n"
+"float d=D.sample(sn,in.uv);\n"
+"if(d<=1e-5||in.uv.y<0.4)return base;\n"
+"float a=float(C.get_width())/C.get_height();\n"
+"float3 p=VP(D,in.uv,a);\n"
+"float3 n=NR(D,in.uv,p,a,2.0);\n"
+"if(n.y<0.85)return base;\n"
+"float3 w=NR(D,in.uv,p,a,16.0);\n"
+"if(dot(n,w)<0.96)return base;\n"
+"float3 N=normalize(n+w*2.0),v=normalize(p),R=reflect(v,N),q=p;\n"
+"float s=p.z*0.015;\n"
+"for(int i=0;i<64;i++){\n"
+"float3 o=q;q+=R*s;s*=1.055;\n"
+"if(q.z<=0.0)break;\n"
+"float2 u=PR(q,a);\n"
+"if(any(u<float2(0.0))||any(u>float2(1.0)))break;\n"
+"float sd=D.sample(sn,u);\n"
+"if(sd<=1e-5||q.z<1.0/sd+p.z*0.002)continue;\n"
+"float3 lo=o,hi=q;\n"
+"for(int j=0;j<6;j++){float3 m=(lo+hi)*0.5;float md=D.sample(sn,PR(m,a));if(md>1e-5&&m.z>1.0/md)hi=m;else lo=m;}\n"
+"float2 h=PR(hi,a);\n"
+"float hd=D.sample(sn,h);\n"
+"if(hd<=1e-5||hi.z-1.0/hd>s*0.15+p.z*0.01)continue;\n"
+"float r=1.0+6.0*saturate(length(hi-p)/(p.z*4.0));\n"
+"float2 x=float2(r/C.get_width(),0.0),y=float2(0.0,r/C.get_height());\n"
+"float3 c=(C.sample(sl,h).rgb*2.0+C.sample(sl,h+x).rgb+C.sample(sl,h-x).rgb+C.sample(sl,h+y).rgb+C.sample(sl,h-y).rgb)/6.0;\n"
+"float2 e=smoothstep(float2(0.0),float2(0.12),h)*smoothstep(float2(0.0),float2(0.12),1.0-h);\n"
+"float f=pow(1.0-saturate(dot(-v,N)),3.0);\n"
+"float k=wet*e.x*e.y*(0.08+0.5*f)*smoothstep(0.4,0.5,in.uv.y);\n"
+"return float4(mix(base.rgb,c,k),base.a);}\n"
+"return base;}\n";
 
 static id<MTLTexture> Clone(id<MTLDevice> dev, id<MTLTexture> src, id<MTLTexture> old) {
     if (old && old.width == src.width && old.height == src.height && old.pixelFormat == src.pixelFormat) return old;
@@ -82,14 +130,23 @@ static id<MTLTexture> Clone(id<MTLDevice> dev, id<MTLTexture> src, id<MTLTexture
     return [dev newTextureWithDescriptor:d];
 }
 
+static void Copy(id<MTLBlitCommandEncoder> b, id<MTLTexture> from, id<MTLTexture> to) {
+    [b copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(from.width, from.height, 1)
+             toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+}
+
 static void Apply(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
-    nPresent++;
     if (![drawable conformsToProtocol:@protocol(CAMetalDrawable)]) return;
     id<MTLTexture> target = ((id<CAMetalDrawable>)drawable).texture;
     id<MTLTexture> depth;
     objc_setAssociatedObject(drawable, &kDone, @YES, OBJC_ASSOCIATION_RETAIN);
     @synchronized (gLock) { depth = gDepth; gDepth = nil; }
-    if (!depth || target.framebufferOnly) { LOG_ONCE(@"skip: depth=%d fbOnly=%d", depth != nil, target.framebufferOnly); return; }
+
+    float goal = fminf(gRain * 3.0f, 1.0f);
+    gWet += (goal - gWet) * 0.02f; // fade in and out
+    float wet = gWet;
+    if (wet < 0.01f || !depth || target.framebufferOnly) return; // dry: do nothing
 
     id<MTLDevice> dev = cb.device;
     if (!gPSO) {
@@ -100,17 +157,17 @@ static void Apply(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
         p.fragmentFunction = [lib newFunctionWithName:@"fs"];
         p.colorAttachments[0].pixelFormat = target.pixelFormat;
         if (lib) gPSO = [dev newRenderPipelineStateWithDescriptor:p error:&err];
-        if (!gPSO) { LOG_ONCE(@"shader error: %@", err); return; }
+        if (!gPSO) {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ Log([NSString stringWithFormat:@"shader error: %@", err]); });
+            return;
+        }
     }
     gColorCopy = Clone(dev, target, gColorCopy);
     gDepthCopy = Clone(dev, depth, gDepthCopy);
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    [b copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-            sourceSize:MTLSizeMake(target.width, target.height, 1)
-             toTexture:gColorCopy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-    [b copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-            sourceSize:MTLSizeMake(depth.width, depth.height, 1)
-             toTexture:gDepthCopy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    Copy(b, target, gColorCopy);
+    Copy(b, depth, gDepthCopy);
     [b endEncoding];
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -121,10 +178,9 @@ static void Apply(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
     [e setRenderPipelineState:gPSO];
     [e setFragmentTexture:gColorCopy atIndex:0];
     [e setFragmentTexture:gDepthCopy atIndex:1];
+    [e setFragmentBytes:&wet length:sizeof(wet) atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
-    nRun++;
-    LOG_ONCE(@"SSR running, depth %lux%lu", (unsigned long)depth.width, (unsigned long)depth.height);
 }
 
 static IMP Hook(Class c, SEL s, id block) {
@@ -152,23 +208,6 @@ static void HookDrawable(Class c) {
     om = Hook(c, m, ^(id self, CFTimeInterval t) { Direct(self); ((void (*)(id, SEL, CFTimeInterval))om)(self, m, t); });
 }
 
-static void ShowStatus(void) {
-    static CATextLayer *text;
-    text = [CATextLayer layer];
-    text.frame = CGRectMake(60, 24, 640, 48);
-    text.fontSize = 12;
-    text.contentsScale = 3;
-    text.shadowOpacity = 1;
-    text.zPosition = 10000;
-    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
-        id app = [NSClassFromString(@"UIApplication") valueForKey:@"sharedApplication"];
-        id window = [[app valueForKey:@"windows"] lastObject];
-        CALayer *root = [window valueForKey:@"layer"];
-        if (root && text.superlayer != root) [root addSublayer:text];
-        text.string = [NSString stringWithFormat:@"SSR v3  depth=%d pick=%d present=%d run=%d\n%@\n%@", nDepth, nPick, nPresent, nRun, gSeen, gLast];
-    }];
-}
-
 __attribute__((constructor)) static void Init(void) {
     @autoreleasepool {
         gLock = [NSObject new];
@@ -181,16 +220,9 @@ __attribute__((constructor)) static void Init(void) {
         __block IMP oEnc = NULL;
         oEnc = Hook(cls, enc, ^id(id self, MTLRenderPassDescriptor *d) {
             id<MTLTexture> t = d.depthAttachment.texture;
-            if (t) {
-                nDepth++;
-                if (t.width >= 640 && t.width * 2 > t.height * 3)
-                    gSeen = [NSString stringWithFormat:@"%lux%lu f%lu s%lu m%lu", (unsigned long)t.width, (unsigned long)t.height,
-                             (unsigned long)t.pixelFormat, (unsigned long)t.sampleCount, (unsigned long)t.storageMode];
-            }
             if (t && t.textureType == MTLTextureType2D && t.width >= 640 && t.width * 2 > t.height * 3 &&
                 (t.pixelFormat == MTLPixelFormatDepth32Float || t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) &&
                 t.storageMode != MTLStorageModeMemoryless) {
-                nPick++;
                 d.depthAttachment.storeAction = MTLStoreActionStore;
                 @synchronized (gLock) {
                     gQueue = [(id<MTLCommandBuffer>)self commandQueue];
@@ -234,6 +266,6 @@ __attribute__((constructor)) static void Init(void) {
             return dr;
         });
         Log(@"libssr loaded");
-        dispatch_async(dispatch_get_main_queue(), ^{ ShowStatus(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ Watch(); });
     }
 }
