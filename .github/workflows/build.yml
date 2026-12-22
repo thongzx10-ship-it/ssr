@@ -1,0 +1,19 @@
+name: Build SSR
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework Metal -framework QuartzCore \
+            -install_name @executable_path/Frameworks/libssr.dylib \
+            SSR.m -o libssr.dylib
+          codesign -s - libssr.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libssr
+          path: libssr.dylib
